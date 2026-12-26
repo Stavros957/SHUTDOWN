@@ -1,0 +1,134 @@
+================================================================================
+SHUTDOWN.COM - DOS Power Off and Reboot Utility (Silent Edition)
+Author: Stavros957 (2026)
+Source: shutdown.asm (16-bit x86 NASM flat binary)
+================================================================================
+
+1. OVERVIEW
+-----------
+SHUTDOWN.COM is a standalone 16-bit DOS utility that powers off or reboots
+x86 PCs from Real Mode or Virtual 8086 (V86) Mode (such as under EMM386).
+
+In the silent edition (shutdown.asm), pre-power-off ACPI diagnostic output
+(print_diagnostics / print_hex16 and msg_diag_*) is removed so power off runs
+without printing PM1a_CNT_BLK or SLP_TYPa values to the console. Error messages,
+usage text, and the reboot notice remain intact.
+
+
+2. BUILDING
+-----------
+Requirements:
+  - NASM (Netwide Assembler)
+
+Command:
+  nasm -f bin shutdown.asm -o shutdown.com
+
+Output:
+  - Flat DOS .COM executable loaded at org 100h (bits 16).
+
+
+3. COMMAND-LINE USAGE
+---------------------
+Syntax:
+  SHUTDOWN [/R] [/?]
+
+Both '/' and '-' option prefixes are accepted, and letter flags are
+case-insensitive.
+
+Options:
+  (none)    Power off the system (APM BIOS first, then ACPI S5).
+  /R, -r    Reboot the system (prints "Rebooting...").
+  /?, /H    Display usage information and exit with code 0.
+
+
+4. POWER-OFF SEQUENCE
+---------------------
+Step 1 - APM BIOS (INT 15h, AH=53h):
+  1. 5300h (BX=0000h)         Installation check.
+  2. 5304h (BX=0000h)         Disconnect any existing APM interface.
+  3. 5301h (BX=0000h)         Connect Real Mode interface.
+  4. 530Eh (BX=0000h, CX=0102h) Request APM driver version 1.2.
+  5. 5308h (BX=0001h, CX=0001h) Enable power management for all devices.
+  6. 5307h (BX=0001h, CX=0003h) Set system power state to Off (0003h).
+
+  If APM checks fail or return without powering off, execution falls through
+  to ACPI.
+
+Step 2 - CPU Mode Detection (SMSW AX, test AL bit 0):
+  - Real Mode (PE=0):
+      Enables the A20 gate (INT 15h AX=2401h, then Port 92h bit 1 while keeping
+      bit 0 clear), loads a flat 4 GB data descriptor into FS via Unreal Mode,
+      and reads ACPI tables directly from physical memory.
+  - Virtual 8086 Mode (PE=1, e.g., EMM386):
+      Copies physical memory into conventional-memory buffers via BIOS
+      INT 15h AH=87h (Move Block) using a local GDT descriptor table.
+
+Step 3 - ACPI Table Discovery and _S5_ Parsing:
+  1. Locates the RSDP ("RSD PTR ", 20-byte checksum = 0) in the first 1 KB of
+     the EBDA (segment at physical 0000:040Eh), then scans 000E0000h-000FFFFFh
+     on 16-byte boundaries.
+  2. Searches the 32-bit RSDT for "FACP" (FADT), verifying table signatures,
+     bounds, and byte checksums. If not found, checks ACPI 2.0+ XSDT (revision
+     >= 2, length >= 36, 36-byte extended checksum = 0, address below 4 GB).
+  3. Reads DSDT (or 64-bit X_DSDT below 4 GB when FACP length >= 148), SMI_CMD,
+     ACPI_ENABLE, PM1a_EVT_BLK, PM1b_EVT_BLK, PM1a_CNT_BLK, PM1b_CNT_BLK, and
+     (when PM1a_CNT_BLK / PM1b_CNT_BLK are 0 in Real Mode, or PM1a_CNT_BLK is 0
+     in V86 Mode) their System I/O X_PM1a_CNT_BLK / X_PM1b_CNT_BLK entries.
+  4. Scans the DSDT AML stream (in overlapping 4096-byte chunks with a 32-byte
+     overlap in V86 Mode) for NameOp (08h) preceding "_S5_" or "\_S5_"
+     followed by PackageOp (12h) with at least 2 elements.
+  5. Decodes the first two AML integer elements (ZeroOp 00h, OneOp 01h,
+     BytePrefix 0Ah, WordPrefix 0Bh, or OnesOp FFh), masks to 3 bits, and
+     shifts left by 10 bits into SLP_TYP (bits 10..12). If no valid _S5_
+     package is found, power off aborts without writing a blind fallback.
+
+Step 4 - Entering ACPI S5 (Soft Off):
+  1. If SCI_EN (bit 0 of PM1a_CNT_BLK) is clear and both SMI_CMD and
+     ACPI_ENABLE are non-zero, writes ACPI_ENABLE to SMI_CMD and polls SCI_EN
+     up to 00200000h iterations.
+  2. Executes CLI and WBINVD.
+  3. Clears WAK_STS (writes 8000h) on PM1a_EVT_BLK and PM1b_EVT_BLK if non-zero.
+  4. Performs read-modify-write on PM1a_CNT_BLK (and PM1b_CNT_BLK if non-zero):
+     masks with 0C3FFh to preserve SCI_EN and unrelated control bits, sets
+     SLP_TYP (bits 10..12), and asserts SLP_EN (bit 13, 2000h).
+  5. Waits 00400000h PAUSE iterations; if the system remains powered on,
+     re-enables interrupts (STI) and reports an error.
+
+
+5. REBOOT SEQUENCE (/R)
+-----------------------
+Prints "Rebooting..." and tries each method in order with short I/O delays
+(port 0EDh) between writes:
+  1. ACPI RESET_REG (Real Mode only): when FADT length >= 129, RESET_REG_SUP
+     flag (bit 10 at offset 112) is set, address space is System I/O (1), and
+     port is below 4 GB and non-zero, writes RESET_VALUE (offset 128) to
+     RESET_REG (offset 116).
+  2. PCI Reset Control Register (Port 0CF9h): clears bits 1..3 (and 0F1h mask),
+     then writes SYS_RST (02h), RST_CPU (04h), and FULL_RST (08h) sequentially.
+  3. 8042 Keyboard Controller (Port 64h): if present (not FFh), waits for input
+     buffer empty (bit 1 clear, up to 1000h reads) and writes 0FEh.
+  4. BIOS Warm Reset Vector: writes 1234h to 0000:0472h and far-jumps to
+     FFFF:0000h.
+
+
+6. EXIT CODES AND ERROR MESSAGES
+--------------------------------
+  0   Help screen displayed (/? or /H).
+  1   Power-off failed with one of the following messages:
+        - ACPI failed: RSDP not found (EBDA / E0000h-FFFFFh).
+        - ACPI failed: RSDT/XSDT or FACP (FADT) not found or inaccessible.
+        - ACPI failed: PM1a_CNT_BLK is 0 (no I/O port).
+        - ACPI failed: valid _S5_ package not found in DSDT (aborted).
+        - ACPI failed: wrote SLP_EN to PM1a_CNT_BLK, but system stayed on.
+        - V86/EMM386 ACPI table read failed (INT 15h AH=87h).
+
+
+7. LIMITATIONS
+--------------
+  - Physical addresses above 4 GB (high dword != 0) for XSDT, table pointers,
+    X_DSDT, RESET_REG, X_PM1a_CNT_BLK, and X_PM1b_CNT_BLK are skipped.
+  - Only System I/O register space (address space ID = 1) is used for extended
+    ACPI register blocks.
+  - In V86 Mode, RSDT, XSDT, and FACP tables larger than 4096 bytes are rejected
+    by v86_load_table, whereas DSDT is streamed in overlapping 4096-byte chunks.
+  - In V86 Mode, do_reboot skips ACPI RESET_REG lookup and starts at Port 0CF9h.
